@@ -12,18 +12,19 @@ client → http://<app>/mcp/jira/mcp   ⇒   forwarded to https://atlassian.jira
 
 ## How it works
 
-- **Transparent forwarding.** An incoming request to `/mcp/<alias>/…` is
-  forwarded byte-for-byte to that alias's `targetUrl`, and the response
-  (including streaming SSE) is streamed straight back. The app does not parse
-  MCP — it treats it as opaque HTTP. All headers are forwarded (auth, tracing,
-  `mcp-session-id`) except connection-specific hop-by-hop headers.
-- **Stateless & horizontally scalable.** The app keeps no request state in
-  memory. All shared state (the registry, rate-limit counters) lives in
-  **AWS DocumentDB**, so any instance behind a load balancer can serve any
-  request. Sessions are disabled — callers may send MCP requests without
-  `initialize`.
-- **Per-alias rate limiting** using an atomic DocumentDB fixed-window counter,
-  so the limit is correct across every machine (not per-process).
+- **Protocol-aware proxying.** Each alias is served by a real FastMCP proxy
+  (`create_proxy(targetUrl)`). An incoming request to `/mcp/<alias>/…` is routed
+  to that alias's proxy, which speaks MCP to the backend. Proxies are built
+  **lazily** from the database on first use and cached per process with a short
+  TTL, so a `register` / `delete` on any machine propagates fleet-wide.
+- **Stateless & horizontally scalable.** Each proxy keeps no session
+  (`stateless_http=True`, plus a fresh backend session per request), and all
+  shared state (the registry, rate-limit counters) lives in **AWS DocumentDB**,
+  so any instance behind a load balancer can serve any request.
+- **Per-alias rate limiting** as a FastMCP middleware backed by an atomic
+  DocumentDB fixed-window counter, so the limit is correct across every machine
+  (not per-process). It counts tool calls; when the limit is hit the caller
+  receives an MCP error (not an HTTP 429), which is the MCP-native behaviour.
 
 ## Project layout
 
@@ -32,10 +33,9 @@ client → http://<app>/mcp/jira/mcp   ⇒   forwarded to https://atlassian.jira
 | `app/config.py` | Environment-driven configuration |
 | `app/db.py` | DocumentDB/MongoDB async client + indexes |
 | `app/registry.py` | alias → targetUrl storage |
-| `app/ratelimit.py` | per-alias distributed rate limiter |
-| `app/http_client.py` | shared outbound HTTP client |
-| `app/forwarder.py` | the transparent reverse proxy |
-| `app/main.py` | FastMCP app + routes (`app` is the ASGI entrypoint) |
+| `app/ratelimit.py` | per-alias distributed rate-limit logic (DB counter) |
+| `app/ratelimit_middleware.py` | that limiter wired in as a FastMCP middleware |
+| `app/main.py` | the Starlette app: lazy per-alias proxies + management API (`app` is the ASGI entrypoint) |
 | `tests/dummy_backend.py` | a fake FastMCP backend for local testing |
 | `tests/smoke_test.py` | end-to-end test |
 
@@ -104,8 +104,9 @@ DocumentDB.
 
 ## Known limitations (v1, by design)
 
-- Every request hits DocumentDB (registry lookup + rate-limit update); no
-  caching yet.
+- Every tool call hits DocumentDB for the rate-limit update. Registry lookups
+  are cached per process for `PROXY_TTL_SECONDS`, so they don't hit the DB on
+  every request.
 - `/register` is unauthenticated — add auth before any shared environment.
 - Rate limiting is per-alias only (not per-caller / per-IP).
 - DocumentDB is used for rate limiting per the team's operability preference;
