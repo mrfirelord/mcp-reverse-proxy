@@ -25,8 +25,3 @@ DOCDB_CA_PATH = os.environ.get("DOCDB_CA_PATH") or None
 # Applied per alias when a registration does not specify its own limit.
 DEFAULT_RATE_REQUESTS = int(os.environ.get("DEFAULT_RATE_REQUESTS", "100"))
 DEFAULT_RATE_WINDOW_SECONDS = int(os.environ.get("DEFAULT_RATE_WINDOW_SECONDS", "60"))
-
-# --- Forwarding -----------------------------------------------------------
-
-# Timeout (seconds) for the outbound request to a backend MCP server.
-FORWARD_TIMEOUT_SECONDS = float(os.environ.get("FORWARD_TIMEOUT_SECONDS", "60"))

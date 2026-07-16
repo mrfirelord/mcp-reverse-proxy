@@ -1,6 +1,6 @@
 # MCP Forwarder — Session Handoff
 
-> Read this first if you're a Claude session continuing this project on a new machine.
+> Read this first if you're a Claude session continuing this project.
 > It captures the goal, decisions, current state, and what's left.
 
 ## Goal
@@ -18,75 +18,73 @@ client → http://<app>/mcp/jira/mcp            ⇒ forwarded to https://atlassi
 client → http://<app>/mcp/hellomcpserver/mcp  ⇒ forwarded to http://mypetproject.com/mcp
 ```
 
-The trailing `/mcp` in the incoming path is the MCP-client convention and is
-**dropped** — requests go to *exactly* the stored `targetUrl` (it is the backend's
-complete endpoint, not a prefix).
+The trailing `/mcp` in the incoming path is the MCP-client convention; the
+per-alias proxy targets *exactly* the stored `targetUrl`.
 
 ## Decisions made (agreed with the user — don't relitigate)
 
-- **Forwarding = transparent HTTP reverse proxy.** We do NOT parse MCP; we forward
-  the raw request byte-for-byte and stream the response back (incl. SSE). Safe
-  because all incoming requests are valid MCP and every target is a real FastMCP
-  endpoint. (User chose this over FastMCP's protocol-parsing `as_proxy`.)
-- **Stateless & horizontally scalable.** Runs on many machines behind a load
-  balancer. No shared in-app state; all state lives in the database. It's fine to
-  hit the DB on every request in v1 (no caching).
+- **Forwarding = protocol-aware FastMCP proxy.** Each alias is served by a real
+  FastMCP proxy built with `create_proxy(targetUrl)` (FastMCP 3.x; `as_proxy` is
+  the deprecated alias). The proxy speaks MCP to the backend, so FastMCP handles
+  the protocol and our rate-limit *middleware* runs inside its pipeline. (This
+  replaced an earlier transparent byte-for-byte HTTP proxy — that approach and
+  its files were removed. See git history if you need it.)
+- **Parent app = plain Starlette; children = FastMCP proxies.** The parent owns
+  the `/mcp/{alias}/...` URL namespace and the management API. A FastMCP instance
+  as the base added little and complicated lifespan handling — the FastMCP value
+  lives in the per-alias proxies.
+- **Stateless & horizontally scalable.** Proxies live in one process's memory
+  and are built **lazily** from the DB on first use, cached per process with a
+  short TTL (`PROXY_TTL_SECONDS`, 30s) so `register`/`delete` on any machine
+  propagates fleet-wide. Each proxy keeps no session (`stateless_http=True` +
+  fresh backend session per request), so any instance serves any request.
 - **Persistence = AWS DocumentDB** (MongoDB-API compatible). Also used for the
   rate limiter. The architect prefers DocDB over Redis for operability.
-- **Sessions disabled** for v1 — callers may send MCP requests without
-  `initialize`. We forward `mcp-session-id` and all other headers, so a backend
-  that *does* use sessions still works end-to-end; the proxy itself keeps none.
-- **Forward all headers** except hop-by-hop (`host`, `content-length`,
-  `connection`, `keep-alive`, `transfer-encoding`, `upgrade`, `proxy-*`, `te`,
-  `trailer`). `Authorization`, tracing, etc. pass straight through.
-- **Rate limiting = per target alias** (protect each backend from overload),
-  DocDB-backed atomic fixed-window counter so the limit is correct across all
-  machines (FastMCP's built-in limiter is in-memory/per-process → wrong here).
-
-### "Based on FastMCP" nuance
-The app owns the whole `/mcp/*` namespace to route by alias, so it's served as a
-Starlette/ASGI app — the same stack FastMCP produces via `http_app()`. We keep a
-`FastMCP` instance as the base (its own MCP endpoint moved to `/_internal/mcp` so
-it never collides with `/mcp/{alias}/...`). Backends and the test server are
-FastMCP. The forwarding path itself is a transparent HTTP proxy.
+- **Rate limiting = per target alias**, implemented as a FastMCP `Middleware`
+  (`DbRateLimitMiddleware`) hooking `on_call_tool`, backed by a DocDB atomic
+  fixed-window counter (correct across all machines; FastMCP's built-in limiter
+  is in-memory/per-process → wrong here). It counts **tool calls** only, so the
+  `initialize` handshake and `tools/list` discovery don't burn the budget.
+  Rejection surfaces as an **MCP error** to the client, not an HTTP 429.
 
 ## Current state: WORKING & VERIFIED end-to-end ✅
 
-Ran MongoDB + a dummy FastMCP backend + the forwarder and the smoke test passed:
+Ran MongoDB + a FastMCP backend + the forwarder and the smoke test passed:
 - Registration → aliases stored in DB.
-- A real MCP `Client` called the `hello` tool **through the proxy** → got
-  `Hello, world!` back from the backend, session-less.
-- Per-alias rate limit (`throttled`, 2/60s) returned `200, 200, 429`.
-- DB verified: registry docs correct, rate-limit buckets present, TTL `expireAt`
-  index created.
+- A real MCP `Client` called a tool **through the per-alias proxy** and got the
+  backend's real result back.
+- Per-alias rate limit (`throttled`, 2 tool calls / 60s) allowed calls 1–2 and
+  rejected call 3 with an MCP rate-limit error.
 
-### Environment facts discovered on the original machine
-- Installed **FastMCP 3.4.4** (NOT 2.x). APIs used and confirmed present in 3.x:
-  `mcp.custom_route(...)`, `mcp.http_app(path=..., stateless_http=...)`, and
-  `mcp.run(transport="http", **transport_kwargs)` (host/port/stateless_http go
-  through `**transport_kwargs`). `from fastmcp import Client` works.
+### Environment facts
+- **FastMCP 3.4.4**. Use `from fastmcp.server import create_proxy` (not the
+  deprecated `FastMCP.as_proxy`). `proxy.add_middleware(...)`,
+  `proxy.http_app(path="/mcp", stateless_http=True)`, `from fastmcp import Client`.
+- A FastMCP `http_app` needs its **ASGI lifespan running** (it starts a session
+  manager task group). We run each per-alias proxy's lifespan in its own
+  background task (entered + exited in the same task — anyio requires this) and
+  dispatch requests into the already-started sub-app.
 - PyMongo **4.17** (native async `AsyncMongoClient`; we deliberately avoid Motor).
-- The dev machine had a **native brew `mongod` on 127.0.0.1:27017**; a Docker
-  Mongo on `*:27017` was redundant and the app used the host one over loopback.
-  On the new machine just run one MongoDB (Docker is fine).
+- The user runs a scratch **user-management FastMCP backend on `:9000`** for
+  testing (tools: `list_users`, etc.). `tests/dummy_backend.py` also defaults to
+  `:9000`, so run it on another port if the scratch server is up.
 
 ## Project layout
 
 ```
 app/
-  config.py       # env-driven config (MONGODB_URI, DB_NAME, DOCDB_CA_PATH, rate defaults, timeout)
-  db.py           # PyMongo AsyncMongoClient (lazy singleton), collections, ensure_indexes_once() (TTL + unique)
-  registry.py     # register / get / list / delete alias  (collection: registry)
-  ratelimit.py    # check_rate_limit(alias) atomic fixed-window counter (collection: rate_limits)
-  http_client.py  # shared httpx.AsyncClient (lazy singleton)
-  forwarder.py    # forward(request): 404 unknown alias, 429 over limit, else stream to targetUrl
-  main.py         # FastMCP instance + @custom_route routes; `app = mcp.http_app(path="/_internal/mcp", stateless_http=True)`
+  config.py                # env-driven config (MONGODB_URI, DB_NAME, DOCDB_CA_PATH, rate defaults)
+  db.py                    # PyMongo AsyncMongoClient (lazy singleton), collections, ensure_indexes_once()
+  registry.py              # register / get / list / delete alias  (collection: registry)
+  ratelimit.py             # check_rate_limit(alias) atomic fixed-window counter (collection: rate_limits)
+  ratelimit_middleware.py  # DbRateLimitMiddleware: the limiter as a FastMCP middleware
+  main.py                  # Starlette app: lazy per-alias create_proxy() + management routes; `app` is the ASGI entrypoint
 tests/
-  dummy_backend.py  # FastMCP server on :9000 with a `hello(name)` tool
-  smoke_test.py     # end-to-end: register, call via proxy, prove 429
-pyproject.toml    # deps: fastmcp>=2.3, httpx, pymongo>=4.9, uvicorn ; dev extra: anyio
+  dummy_backend.py         # FastMCP server with a `hello(name)` tool
+  smoke_test.py            # end-to-end: register, call via proxy, prove rate-limit rejection
+pyproject.toml             # deps: fastmcp, httpx, pymongo>=4.9, uvicorn ; dev extra: anyio
 .env.example
-README.md         # step-by-step run guide (novice-friendly)
+README.md                  # step-by-step run guide (novice-friendly)
 ```
 
 ### HTTP surface
@@ -94,15 +92,14 @@ README.md         # step-by-step run guide (novice-friendly)
 |---|---|
 | `POST /register` | body `{"alias","targetUrl","rateLimit?":{"requests","windowSeconds"}}` |
 | `GET /registrations` | list aliases |
-| `DELETE /register/{alias}` | remove alias |
+| `DELETE /register/{alias}` | remove alias (also evicts the local cached proxy) |
 | `GET /health` | liveness |
-| `ANY /mcp/{alias}/{tail:path}` | the proxy MCP clients connect to |
+| `ANY /mcp/{alias}/{tail}` | the proxy MCP clients connect to |
 
-## How to get running on the new machine
+## How to get running
 
 The user is **new to Python** — give exact commands. `.venv/` is gitignored, so
-recreate it. FastMCP + PyMongo async are safest on **Python 3.12/3.13** (avoid
-3.14 for now).
+recreate it. Safest on **Python 3.12/3.13**.
 
 ```bash
 cd mcp-forwarder
@@ -112,7 +109,7 @@ cp .env.example .env
 
 # Terminal 1: MongoDB (DocumentDB is API-compatible; local Mongo proves the logic)
 docker run --rm -p 27017:27017 mongo
-# Terminal 2: dummy backend
+# Terminal 2: a backend (use another port if :9000 is taken)
 python tests/dummy_backend.py
 # Terminal 3: the forwarder
 uvicorn app.main:app --port 8000
@@ -123,18 +120,57 @@ python tests/smoke_test.py
 ## What's left / next steps (v1 gaps, by design)
 
 1. **Auth on `/register`** — currently open. Add a guard before any shared env.
-   *(User was asked and hasn't answered yet — offer this first.)*
+   *(Was asked, still unanswered — offer this first.)*
 2. **AWS DocumentDB wiring** — set `MONGODB_URI` to the cluster string and
-   `DOCDB_CA_PATH` to the Amazon RDS `global-bundle.pem`; the app enables TLS
-   automatically when `DOCDB_CA_PATH` is set. Test connectivity against a real
-   cluster (DocDB has some MongoDB feature gaps — verify TTL index + `find_one_and_update`
-   upsert behave; they're standard and expected to work).
-3. No registry caching yet (hits DB every request) — fine for v1; revisit if hot.
-4. Rate limiting is per-alias only (not per-caller/IP).
-5. Not yet a git repo, no CI, no Dockerfile for the app itself — add if desired.
+   `DOCDB_CA_PATH` to the Amazon RDS `global-bundle.pem`; TLS enables
+   automatically when `DOCDB_CA_PATH` is set. Verify TTL index + `find_one_and_update`
+   upsert behave on a real cluster.
+3. **Error handling in the proxy path** — decide behaviour when a backend is
+   unreachable / slow (timeouts, surfaced error shape).
+4. **Rate-limit granularity** — currently counts tool calls only; consider also
+   counting resource reads / prompt gets if backends need protecting there.
+5. Rate limiting is per-alias only (not per-caller/IP).
+6. No CI or app Dockerfile yet.
+
+## Who the user is / how to work with them (IMPORTANT — memory does not transfer)
+
+These were saved to Claude's local memory on the previous machine, which does
+**not** sync to a new machine. So they live here:
+
+- **New to Python.** Explain Python fundamentals as they come up (venvs, async/
+  await, imports, packaging). No question is too basic. Give exact commands.
+- **Comes from Java; wants type hints everywhere.** Fully annotate signatures
+  (params + return types) and prefer explicit over inferred. Java analogies land
+  well when explaining Python concepts.
+- **Keep code heavily commented.**
+- The user has a scratch **user-management FastMCP backend on `:9000`** for
+  testing (tools `list_users`, `get_user`, `create_user`, `update_user`,
+  `delete_user`). It may or may not be running on the new machine.
+
+## Where we left off (session 2026-07-16)
+
+**Code state:** the pivot to the protocol-aware design (above) is complete and
+verified end-to-end. Then we consolidated `ensure_indexes_once()` to run only in
+the startup lifespan, and started adding type hints (`_lifespan` is annotated:
+`(app: Starlette) -> AsyncIterator[None]`).
+
+> ⚠️ **If continuing on a different machine, these changes must be committed and
+> pushed first** — otherwise the new machine won't have them. A commit message
+> was drafted; check `git log`/`git status` to see whether it landed.
+
+**In-progress activity:** we're doing a **function-by-function walkthrough of
+`app/main.py`**, with the user, explaining each in depth (Python concepts + Java
+analogies). Covered so far: `register`, `_lifespan`, `_teardown`. 
+
+**Next up in the walkthrough:** `_ProxyEntry` / `_build_proxy` / `_dispatch`
+(and `_get_proxy`). Pick up there.
+
+**Pending type-hint cleanup** (user wants these): `_ProxyEntry.__init__` params
+(`app`, `task`, `shutdown_event`, `registration`) and the locals/inner funcs in
+`_build_proxy` are still unannotated. Offer to annotate each function as you
+review it.
 
 ## Notes for the continuing session
-- There is a plan file at `~/.claude/plans/shiny-doodling-flask.md` on the
-  original machine (won't transfer) — this HANDOFF supersedes it.
 - Verify behavior by actually running the smoke test, not just reading code.
-- Keep code heavily commented; the user is learning Python.
+- Housekeeping: `.idea/` is untracked and probably should be gitignored;
+  `uv.lock` is untracked and probably should be committed.

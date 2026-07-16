@@ -6,7 +6,8 @@ readme = "README.md"
 # FastMCP + PyMongo async need a modern Python. 3.12 / 3.13 are the safest today.
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp>=2.3",
+    # We import create_proxy from fastmcp.server and use the middleware API — 3.x.
+    "fastmcp>=3.0",
     "httpx>=0.27",
     # PyMongo 4.9+ ships the native async client (AsyncMongoClient). We use it
     # instead of Motor, which MongoDB has deprecated.
